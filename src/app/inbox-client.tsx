@@ -1566,7 +1566,7 @@ function ThreadPane({
         </div>
       ) : null}
 
-<div className="conv-thread">
+      <div className="conv-thread">
         {messages.map((message) => {
           const isInbound = message.direction === 'inbound';
           const canShowReplyDiff =
