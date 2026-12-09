@@ -5,6 +5,7 @@ import { db } from '@/lib/db';
 import { inboxGroups, isInboxGroup, statusesForGroup } from '@/lib/status';
 import { getTicketTags } from '@/lib/ticket-tags';
 import { routeSourceLabel, templateLabelFor } from '@/lib/template-labels';
+import { isManualFolderId, manualFolderDefinitions } from '@/lib/ticket-folders';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,6 +21,11 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const requestedGroup = url.searchParams.get('status') || 'pending_review';
   const group = isInboxGroup(requestedGroup) ? requestedGroup : 'pending_review';
+  // Carpeta de seguimiento manual (ver src/lib/ticket-folders.ts): cuando se
+  // pide una carpeta valida, sustituye por completo el filtro por `status` -
+  // se listan los tickets con esa carpeta sea cual sea su estado real.
+  const requestedFolder = url.searchParams.get('folder');
+  const folder = requestedFolder && isManualFolderId(requestedFolder) ? requestedFolder : null;
   const q = String(url.searchParams.get('q') || '').trim();
   const limit = clampLimit(Number(url.searchParams.get('limit') || DEFAULT_LIMIT));
   const statuses = statusesForGroup(group);
@@ -33,12 +39,11 @@ export async function GET(request: Request) {
       }
     : {};
 
-  const where: Prisma.TicketWhereInput = {
-    status: { in: statuses },
-    ...searchWhere
-  };
+  const where: Prisma.TicketWhereInput = folder
+    ? { manualFolder: folder, ...searchWhere }
+    : { status: { in: statuses }, ...searchWhere };
 
-  const [tickets, counts] = await Promise.all([
+  const [tickets, counts, folderCounts] = await Promise.all([
     db.ticket.findMany({
       where,
       orderBy: { receivedAt: 'asc' },
@@ -60,6 +65,17 @@ export async function GET(request: Request) {
         const count = await db.ticket.count({
           where: {
             status: { in: item.statuses },
+            ...searchWhere
+          }
+        });
+        return [item.id, count] as const;
+      })
+    ),
+    Promise.all(
+      manualFolderDefinitions.map(async (item) => {
+        const count = await db.ticket.count({
+          where: {
+            manualFolder: item.id,
             ...searchWhere
           }
         });
@@ -127,6 +143,7 @@ const emails = Array.from(
       caseReasoning: ticket.caseReasoningJson,
       critic: ticket.criticJson,
       status: ticket.status,
+      manualFolder: ticket.manualFolder,
       sendError: ticket.sendError,
       sentAt: ticket.sentAt?.toISOString() || null,
       imapUid: ticket.imapUid,
@@ -147,6 +164,7 @@ const emails = Array.from(
       }))
     })),
     counts: Object.fromEntries(counts),
+    folderCounts: Object.fromEntries(folderCounts),
     selectedTicketId: tickets[0]?.id || null,
     serverTime: new Date().toISOString()
   });
