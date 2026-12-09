@@ -15,6 +15,11 @@ import {
   labelForStatus,
   statusTone
 } from '@/lib/status';
+import {
+  type ManualFolderId,
+  labelForManualFolder,
+  manualFolderDefinitions
+} from '@/lib/ticket-folders';
 import { ReplyDiffView } from './reply-diff-view';
 
 type TicketEvent = {
@@ -68,12 +73,14 @@ type Ticket = {
   webmailSyncError: string | null;
   updatedAt: string;
   auditEvents: TicketEvent[];
+  manualFolder: string | null;
 };
 
 type InboxResponse = {
   ok: boolean;
   tickets: Ticket[];
   counts: Record<InboxGroup, number>;
+  folderCounts: Record<string, number>;
   selectedTicketId: string | null;
   serverTime: string;
   error?: string;
@@ -161,6 +168,8 @@ const tagFilterOptions: { id: ActiveTagFilter; label: string }[] = [
 
 export function InboxClient({ userEmail }: { userEmail: string }) {
   const [activeGroup, setActiveGroup] = useState<InboxGroup>('pending_review');
+  const [activeFolder, setActiveFolder] = useState<ManualFolderId | null>(null);
+  const [folderCounts, setFolderCounts] = useState<Record<string, number>>({});
   const [query, setQuery] = useState('');
   const [orderMin, setOrderMin] = useState<string>('');
   const [orderMax, setOrderMax] = useState<string>('');
@@ -224,7 +233,9 @@ const visibleTickets = useMemo(() => {
       if (!matches) return false;
     }
     // 💡 HILO RESUELTO: Ocultar si la última palabra la dijimos nosotros
-    if (activeGroup === 'pending_review') {
+    // (no aplica dentro de una carpeta manual: ahi queremos ver el ticket
+    // pase lo que pase con su status real).
+    if (!activeFolder && activeGroup === 'pending_review') {
       const isAlreadyHandled = ['sent', 'edited_sent', 'approved_sent', 'discarded'].includes(ticket.status);
       const hasSentReply = Boolean(ticket.finalReply || ticket.sentAt);
 
@@ -289,17 +300,20 @@ const visibleTickets = useMemo(() => {
       }
 
       return tagIds.includes(activeTagFilter);
-  }).sort((a, b) => (activeGroup === 'sent' ? new Date(b.sentAt || b.updatedAt).getTime() - new Date(a.sentAt || a.updatedAt).getTime() : 0));
-}, [activeTagFilter, activeGroup, tickets, orderMin, orderMax]);
+  }).sort((a, b) => (!activeFolder && activeGroup === 'sent' ? new Date(b.sentAt || b.updatedAt).getTime() - new Date(a.sentAt || a.updatedAt).getTime() : 0));
+}, [activeTagFilter, activeGroup, activeFolder, tickets, orderMin, orderMax]);
 
   const selectedTicket = useMemo(
     () => visibleTickets.find((t) => t.id === selectedId) || visibleTickets[0] || null,
     [selectedId, visibleTickets]
   );
 
-  const isSentGroup = activeGroup === 'sent';
-  const isPendingReviewGroup = activeGroup === 'pending_review';
-  const isDiscardedGroup = activeGroup === 'discarded';
+  // Estas tres banderas controlan los toolbars/acciones de bandeja (descartar
+  // en bloque, restaurar, exportar enviados); dentro de una carpeta manual
+  // ninguna aplica, porque la carpeta mezcla tickets de cualquier status.
+  const isSentGroup = !activeFolder && activeGroup === 'sent';
+  const isPendingReviewGroup = !activeFolder && activeGroup === 'pending_review';
+  const isDiscardedGroup = !activeFolder && activeGroup === 'discarded';
   const canSelectRows = isSentGroup || isPendingReviewGroup;
   const hasRowActions = canSelectRows || isDiscardedGroup;
 
@@ -348,7 +362,9 @@ const visibleTickets = useMemo(() => {
 
   const loadTickets = useCallback(
     async (reason: LoadReason = 'manual') => {
-      const params = new URLSearchParams({ status: activeGroup, limit: '100' });
+      const params = activeFolder
+          ? new URLSearchParams({ folder: activeFolder, limit: '100' })
+          : new URLSearchParams({ status: activeGroup, limit: '100' });
       if (query.trim()) params.set('q', query.trim());
 
       try {
@@ -369,6 +385,7 @@ const visibleTickets = useMemo(() => {
         knownIds.current = incomingIds;
         setTickets(data.tickets.map(fixTicket));
         setCounts(data.counts || {});
+        setFolderCounts(data.folderCounts || {});
         setUpdatedAt(new Date(data.serverTime));
 
         setSelectedId((current) => {
@@ -383,7 +400,7 @@ const visibleTickets = useMemo(() => {
         setLoading(false);
       }
     },
-    [activeGroup, query]
+    [activeGroup, activeFolder, query]
   );
 
   const loadConversation = useCallback(async (email: string, ticketId?: string | null) => {
@@ -665,6 +682,42 @@ const visibleTickets = useMemo(() => {
     }
   };
 
+  const setTicketFolder = async (ticketId: string, folder: ManualFolderId | null) => {
+    if (!ticketId) return;
+    const previous = tickets.find((t) => t.id === ticketId)?.manualFolder ?? null;
+    if (previous === folder) return;
+
+    // Optimista: se ve el cambio al instante en la fila/ficha, y si falla la
+    // llamada se revierte y se avisa.
+    setTickets((current) =>
+      current.map((t) => (t.id === ticketId ? { ...t, manualFolder: folder } : t))
+    );
+    setSubmitting('folder');
+    setError('');
+
+    try {
+      const response = await fetch(`/api/tickets/${ticketId}/folder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder })
+      });
+      const data = (await response.json().catch(() => null)) as
+        | { ok: boolean; error?: string }
+        | null;
+      if (!response.ok || !data?.ok) {
+        throw new Error(data?.error || 'No se pudo mover el ticket de carpeta.');
+      }
+      await loadTickets('action');
+    } catch (err) {
+      setTickets((current) =>
+        current.map((t) => (t.id === ticketId ? { ...t, manualFolder: previous } : t))
+      );
+      setError(err instanceof Error ? err.message : 'No se pudo mover el ticket de carpeta.');
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
 const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selectedTicket?.id || null;
 
   const addAttachmentFiles = async (files: FileList) => {
@@ -883,18 +936,42 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
             <nav className="status-nav">
   {inboxGroups.map((group) => {
     const countToDisplay =
-      group.id === activeGroup && activeTagFilter !== 'all'
+      !activeFolder && group.id === activeGroup && activeTagFilter !== 'all'
         ? visibleTickets.length
         : counts[group.id] || 0;
 
     return (
       <button
-        className={group.id === activeGroup ? 'status-link active' : 'status-link'}
+        className={!activeFolder && group.id === activeGroup ? 'status-link active' : 'status-link'}
         key={group.id}
         type="button"
-        onClick={() => setActiveGroup(group.id)}
+        onClick={() => {
+          setActiveFolder(null);
+          setActiveGroup(group.id);
+        }}
       >
         <span>{group.label}</span>
+        <strong>{countToDisplay}</strong>
+      </button>
+    );
+  })}
+</nav>
+            <p className="rail-subheading">Carpetas</p>
+            <nav className="status-nav">
+  {manualFolderDefinitions.map((folderDef) => {
+    const countToDisplay =
+      folderDef.id === activeFolder && activeTagFilter !== 'all'
+        ? visibleTickets.length
+        : folderCounts[folderDef.id] || 0;
+
+    return (
+      <button
+        className={folderDef.id === activeFolder ? 'status-link active' : 'status-link'}
+        key={folderDef.id}
+        type="button"
+        onClick={() => setActiveFolder(folderDef.id)}
+      >
+        <span>{folderDef.label}</span>
         <strong>{countToDisplay}</strong>
       </button>
     );
@@ -1160,6 +1237,9 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
                         <span className="row-preview">{preview(ticket.originalText)}</span>
                         <span className="row-tags">
   <TagBadges tags={ticket.tags} />
+  {ticket.manualFolder ? (
+    <em className="folder-badge">📁 {labelForManualFolder(ticket.manualFolder)}</em>
+  ) : null}
   {(() => {
     const existingLabels = new Set(
       ticket.tags.map((t) => t.label.toLowerCase().trim())
@@ -1240,6 +1320,7 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
             onSubmitFollowUp={submitThreadFollowUp}
             onSubmitReview={submitAction}
             onRestoreTicket={restoreDiscardedTicket}
+            onSetFolder={setTicketFolder}
             pendingTicketId={threadPendingTicketId}
             selectedTicket={selectedTicket}
             submitting={submitting}
@@ -1364,6 +1445,7 @@ function ThreadPane({
   onSubmitFollowUp,
   onSubmitReview,
   onRestoreTicket,
+  onSetFolder,
   pendingTicketId,
   selectedTicket,
   submitting,
@@ -1386,6 +1468,7 @@ function ThreadPane({
   onSubmitFollowUp: () => void;
   onSubmitReview: (action: SubmitAction, ticketId?: string) => void;
   onRestoreTicket: (ticketId: string) => void;
+  onSetFolder: (ticketId: string, folder: ManualFolderId | null) => void;
   pendingTicketId: string | null;
   selectedTicket: Ticket | null;
   submitting: string | null;
@@ -1462,7 +1545,28 @@ function ThreadPane({
         </div>
       ) : null}
 
-      <div className="conv-thread">
+      {selectedTicket ? (
+        <div className="folder-move-strip">
+          <span>Carpeta de seguimiento</span>
+          <select
+            value={selectedTicket.manualFolder || ''}
+            disabled={submitting === 'folder'}
+            onChange={(event) => {
+              const { value } = event.target;
+              onSetFolder(selectedTicket.id, value ? (value as ManualFolderId) : null);
+            }}
+          >
+            <option value="">Sin carpeta</option>
+            {manualFolderDefinitions.map((folderDef) => (
+              <option key={folderDef.id} value={folderDef.id}>
+                {folderDef.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+
+<div className="conv-thread">
         {messages.map((message) => {
           const isInbound = message.direction === 'inbound';
           const canShowReplyDiff =
