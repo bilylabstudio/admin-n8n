@@ -954,6 +954,27 @@ button {
   text-align: center;
 }
 
+.load-more-footer {
+  display: flex;
+  justify-content: center;
+  padding: 14px 0 6px;
+}
+
+.load-more-footer button {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 8px 16px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.load-more-footer button:disabled {
+  color: var(--ink-muted);
+  cursor: default;
+}
+
 .shell {
   min-height: 100vh;
 }
