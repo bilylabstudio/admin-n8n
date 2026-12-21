@@ -2,7 +2,6 @@
 
 import type { TicketStatus } from '@prisma/client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import approvedReplies from '../data/approved-reply-memory.seed.json';
 import {
   formatCustomerOrderLine,
   formatOrderCountLabel,
@@ -74,6 +73,16 @@ type Ticket = {
   updatedAt: string;
   auditEvents: TicketEvent[];
   manualFolder: string | null;
+  matchedOrders: Array<{ id: string; orderNumber: string }>;
+};
+
+type SortDirection = 'asc' | 'desc';
+
+type OrderSearchInfo = {
+  from: number;
+  to: number;
+  customerCount: number;
+  matchedOrders: Array<{ customerEmail: string; orderNumber: string }>;
 };
 
 type InboxResponse = {
@@ -83,6 +92,8 @@ type InboxResponse = {
   folderCounts: Record<string, number>;
   selectedTicketId: string | null;
   serverTime: string;
+  pagination?: { direction: SortDirection; nextCursor: string | null };
+  orderSearch?: OrderSearchInfo;
   error?: string;
 };
 
@@ -173,6 +184,21 @@ export function InboxClient({ userEmail }: { userEmail: string }) {
   const [query, setQuery] = useState('');
   const [orderMin, setOrderMin] = useState<string>('');
   const [orderMax, setOrderMax] = useState<string>('');
+  // "Aplicado" = lo que realmente se envia al servidor; separado de los
+  // inputs (orderMin/orderMax) para no lanzar una busqueda en cada tecla.
+  const [appliedOrderFrom, setAppliedOrderFrom] = useState<string>('');
+  const [appliedOrderTo, setAppliedOrderTo] = useState<string>('');
+  const [orderSearchInfo, setOrderSearchInfo] = useState<OrderSearchInfo | null>(null);
+  const [anchorDateInput, setAnchorDateInput] = useState<string>('');
+  const [appliedAnchorDate, setAppliedAnchorDate] = useState<string>('');
+  const [listDirection, setListDirection] = useState<SortDirection>('asc');
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // Una vez el agente ha pedido mas paginas, el refresco automatico (cada
+  // 7s) deja de reemplazar la lista entera: lo contrario tiraria el
+  // progreso de paginacion cada pocos segundos. Vuelve a false en cuanto
+  // se recarga la pagina 1 (cambio de bandeja/carpeta/busqueda/fecha).
+  const [beyondFirstPage, setBeyondFirstPage] = useState(false);
   const [activeTagFilter, setActiveTagFilter] = useState<ActiveTagFilter>('all');
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
@@ -206,32 +232,16 @@ export function InboxClient({ userEmail }: { userEmail: string }) {
   const [exportSelection, setExportSelection] = useState<Set<string>>(() => new Set());
   const [exportingAllSent, setExportingAllSent] = useState(false);
 
+const isOrderSearchActive = Boolean(appliedOrderFrom || appliedOrderTo);
+
 const visibleTickets = useMemo(() => {
+  // 🔎 BUSQUEDA POR PEDIDO: el servidor ya ha resuelto que clientes
+  // corresponden a ese pedido y ha traido TODOS sus tickets (cualquier
+  // bandeja/estado), ya ordenados. No se reaplican aqui los filtros de
+  // bandeja/etiqueta: es una vista distinta, de "historial del cliente".
+  if (isOrderSearchActive) return tickets;
+
   return tickets.filter((ticket) => {
-    // 🟢 FILTRO POR RANGO DE PEDIDOS
-    if (orderMin || orderMax) {
-      const rawOrders: string[] = [];
-      if ((ticket as any).orderId) rawOrders.push(String((ticket as any).orderId));
-      if ((ticket as any).orderNumber) rawOrders.push(String((ticket as any).orderNumber));
-      if (Array.isArray((ticket as any).orders)) {
-        (ticket as any).orders.forEach((o: any) => rawOrders.push(String(o.id || o.number || o)));
-      }
-      if (Array.isArray((ticket as any).matchedOrders)) {
-        (ticket as any).matchedOrders.forEach((o: any) => rawOrders.push(String(o.id || o.number || o)));
-      }
-
-      const numericOrders = rawOrders
-        .map((o) => parseInt(o.replace(/\D/g, ''), 10))
-        .filter((n) => !isNaN(n));
-
-      if (numericOrders.length === 0) return false;
-
-      const min = orderMin ? parseInt(orderMin, 10) : -Infinity;
-      const max = orderMax ? parseInt(orderMax, 10) : Infinity;
-
-      const matches = numericOrders.some((num) => num >= min && num <= max);
-      if (!matches) return false;
-    }
     // 💡 HILO RESUELTO: Ocultar si la última palabra la dijimos nosotros
     // (no aplica dentro de una carpeta manual: ahi queremos ver el ticket
     // pase lo que pase con su status real).
@@ -300,8 +310,12 @@ const visibleTickets = useMemo(() => {
       }
 
       return tagIds.includes(activeTagFilter);
-  }).sort((a, b) => (!activeFolder && activeGroup === 'sent' ? new Date(b.sentAt || b.updatedAt).getTime() - new Date(a.sentAt || a.updatedAt).getTime() : 0));
-}, [activeTagFilter, activeGroup, activeFolder, tickets, orderMin, orderMax]);
+  });
+  // El orden (mas antiguo primero para las bandejas de trabajo, mas
+  // reciente primero para "Enviados") ya lo decide el servidor - ver
+  // sortDirectionForGroup en src/lib/ticket-pagination.ts - asi que aqui
+  // no se reordena.
+}, [activeTagFilter, activeGroup, activeFolder, tickets, isOrderSearchActive]);
 
   const selectedTicket = useMemo(
     () => visibleTickets.find((t) => t.id === selectedId) || visibleTickets[0] || null,
@@ -311,9 +325,13 @@ const visibleTickets = useMemo(() => {
   // Estas tres banderas controlan los toolbars/acciones de bandeja (descartar
   // en bloque, restaurar, exportar enviados); dentro de una carpeta manual
   // ninguna aplica, porque la carpeta mezcla tickets de cualquier status.
-  const isSentGroup = !activeFolder && activeGroup === 'sent';
-  const isPendingReviewGroup = !activeFolder && activeGroup === 'pending_review';
-  const isDiscardedGroup = !activeFolder && activeGroup === 'discarded';
+  // Tampoco aplican durante una busqueda por pedido: ahi "visibleTickets" es
+  // el historial completo de un cliente (cualquier bandeja/estado), asi que
+  // una accion en bloque pensada para una bandeja concreta actuaria sobre
+  // tickets que no son realmente de esa bandeja.
+  const isSentGroup = !activeFolder && !isOrderSearchActive && activeGroup === 'sent';
+  const isPendingReviewGroup = !activeFolder && !isOrderSearchActive && activeGroup === 'pending_review';
+  const isDiscardedGroup = !activeFolder && !isOrderSearchActive && activeGroup === 'discarded';
   const canSelectRows = isSentGroup || isPendingReviewGroup;
   const hasRowActions = canSelectRows || isDiscardedGroup;
 
@@ -361,14 +379,31 @@ const visibleTickets = useMemo(() => {
   }, [visibleTickets, activeGroup]);
 
   const loadTickets = useCallback(
-    async (reason: LoadReason = 'manual') => {
-      const params = activeFolder
+    async (reason: LoadReason = 'manual', options: { cursor?: string | null; append?: boolean } = {}) => {
+      const orderFrom = appliedOrderFrom.trim();
+      const orderTo = appliedOrderTo.trim();
+      const isOrderSearch = Boolean(orderFrom || orderTo);
+
+      // En modo busqueda por pedido, el pedido manda: ignora bandeja,
+      // carpeta, texto de busqueda y fecha ancla (ver /api/tickets).
+      const params = isOrderSearch
+        ? new URLSearchParams({ limit: '100' })
+        : activeFolder
           ? new URLSearchParams({ folder: activeFolder, limit: '100' })
           : new URLSearchParams({ status: activeGroup, limit: '100' });
-      if (query.trim()) params.set('q', query.trim());
+
+      if (isOrderSearch) {
+        if (orderFrom) params.set('orderFrom', orderFrom);
+        if (orderTo) params.set('orderTo', orderTo);
+      } else {
+        if (query.trim()) params.set('q', query.trim());
+        if (appliedAnchorDate) params.set('anchorDate', appliedAnchorDate);
+      }
+      if (options.cursor) params.set('cursor', options.cursor);
 
       try {
-        if (reason === 'initial') setLoading(true);
+        if (reason === 'initial' || (!options.append && reason === 'manual')) setLoading(true);
+        if (options.append) setLoadingMore(true);
         setError('');
 
         const response = await fetch(`/api/tickets?${params.toString()}`, { cache: 'no-store' });
@@ -377,31 +412,97 @@ const visibleTickets = useMemo(() => {
           throw new Error(data.error || 'No se pudo actualizar la bandeja.');
         }
 
-        const previousIds = knownIds.current;
-        const incomingIds = new Set(data.tickets.map((t) => t.id));
-        const hasNewTickets =
-          previousIds.size > 0 && data.tickets.some((t) => !previousIds.has(t.id));
+        const incoming = data.tickets.map(fixTicket);
 
-        knownIds.current = incomingIds;
-        setTickets(data.tickets.map(fixTicket));
-        setCounts(data.counts || {});
-        setFolderCounts(data.folderCounts || {});
+        if (options.append) {
+          setTickets((prev) => {
+            const seen = new Set(prev.map((t) => t.id));
+            return [...prev, ...incoming.filter((t) => !seen.has(t.id))];
+          });
+        } else {
+          const previousIds = knownIds.current;
+          const incomingIds = new Set(incoming.map((t) => t.id));
+          const hasNewTickets =
+            previousIds.size > 0 && incoming.some((t) => !previousIds.has(t.id));
+
+          knownIds.current = incomingIds;
+          setTickets(incoming);
+
+          setSelectedId((current) => {
+            if (current && incomingIds.has(current)) return current;
+            return data.selectedTicketId;
+          });
+
+          if (hasNewTickets && reason === 'poll') setNotice('Nuevo correo recibido');
+        }
+
+        // En busqueda por pedido el servidor no recalcula los contadores de
+        // bandeja/carpeta (serian irrelevantes); se dejan los que ya habia.
+        if (!data.orderSearch) {
+          setCounts(data.counts || {});
+          setFolderCounts(data.folderCounts || {});
+        }
+        setOrderSearchInfo(data.orderSearch || null);
+        setListDirection(data.pagination?.direction || 'asc');
+        setNextCursor(data.pagination?.nextCursor ?? null);
         setUpdatedAt(new Date(data.serverTime));
-
-        setSelectedId((current) => {
-          if (current && incomingIds.has(current)) return current;
-          return data.selectedTicketId;
-        });
-
-        if (hasNewTickets && reason === 'poll') setNotice('Nuevo correo recibido');
       } catch (err) {
         setError(err instanceof Error ? err.message : 'No se pudo actualizar la bandeja.');
       } finally {
         setLoading(false);
+        setLoadingMore(false);
       }
     },
-    [activeGroup, activeFolder, query]
+    [activeGroup, activeFolder, query, appliedOrderFrom, appliedOrderTo, appliedAnchorDate]
   );
+
+  // Pide la siguiente pagina en el mismo orden/direccion que ya se esta
+  // mostrando (ver "nextCursor"/"listDirection" en la respuesta del API).
+  const loadMoreTickets = useCallback(() => {
+    if (!nextCursor || loadingMore) return;
+    setBeyondFirstPage(true);
+    void loadTickets('manual', { cursor: nextCursor, append: true });
+  }, [nextCursor, loadingMore, loadTickets]);
+
+  // "Nº Pedido" ya no filtra solo lo cargado en pantalla: al pulsar Buscar
+  // se lanza una busqueda en servidor que resuelve el pedido a su/sus
+  // cliente(s) y trae TODO su historial de tickets (cualquier bandeja).
+  const runOrderSearch = useCallback(() => {
+    if (!orderMin && !orderMax) return;
+    knownIds.current = new Set();
+    setSelectedId(null);
+    setNotice('');
+    setAppliedOrderFrom(orderMin);
+    setAppliedOrderTo(orderMax);
+  }, [orderMin, orderMax]);
+
+  const clearOrderSearch = useCallback(() => {
+    setOrderMin('');
+    setOrderMax('');
+    setAppliedOrderFrom('');
+    setAppliedOrderTo('');
+    setOrderSearchInfo(null);
+    knownIds.current = new Set();
+    setSelectedId(null);
+  }, []);
+
+  // "Ver mensajes de otros momentos": ancla la bandeja actual a una fecha
+  // concreta (en vez de siempre arrancar por lo mas antiguo/reciente) y
+  // sigue pudiendo paginar hacia delante desde ahi con "Cargar más".
+  const jumpToAnchorDate = useCallback(() => {
+    if (!anchorDateInput) return;
+    knownIds.current = new Set();
+    setSelectedId(null);
+    setNotice('');
+    setAppliedAnchorDate(anchorDateInput);
+  }, [anchorDateInput]);
+
+  const clearAnchorDate = useCallback(() => {
+    setAnchorDateInput('');
+    setAppliedAnchorDate('');
+    knownIds.current = new Set();
+    setSelectedId(null);
+  }, []);
 
   const loadConversation = useCallback(async (email: string, ticketId?: string | null) => {
     setSelectedCustomerEmail(email);
@@ -440,13 +541,20 @@ const visibleTickets = useMemo(() => {
     knownIds.current = new Set();
     setSelectedId(null);
     setNotice('');
+    setBeyondFirstPage(false);
     void loadTickets('initial');
   }, [loadTickets]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => void loadTickets('poll'), POLL_MS);
+    const timer = window.setInterval(() => {
+      // Si ya se han cargado paginas extra, el refresco automatico se
+      // detiene (ver declaracion de beyondFirstPage) para no perder esa
+      // paginacion; el agente sigue pudiendo refrescar a mano.
+      if (beyondFirstPage) return;
+      void loadTickets('poll');
+    }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [loadTickets]);
+  }, [loadTickets, beyondFirstPage]);
 
   useEffect(() => {
   if (!selectedTicket || dirty) return;
@@ -939,7 +1047,6 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
       !activeFolder && group.id === activeGroup && activeTagFilter !== 'all'
         ? visibleTickets.length
         : counts[group.id] || 0;
-
     return (
       <button
         className={!activeFolder && group.id === activeGroup ? 'status-link active' : 'status-link'}
@@ -1000,32 +1107,78 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
                   placeholder="Email, cliente o asunto"
                 />
               </label>
-              <div className="flex items-center gap-1.5 my-2 px-1">
-          <span className="text-[11px] text-gray-500 font-medium">Nº Pedido:</span>
-          <input
-            type="number"
-            placeholder="Desde"
-            value={orderMin}
-            onChange={(e) => setOrderMin(e.target.value)}
-            className="w-20 px-2 py-1 text-xs border border-gray-300 rounded focus:outline-none"
-          />
-          <span className="text-xs text-gray-400">-</span>
-          <input
-            type="number"
-            placeholder="Hasta"
-            value={orderMax}
-            onChange={(e) => setOrderMax(e.target.value)}
-            className="w-20 px-2 py-1 text-xs border border-gray-300 rounded focus:outline-none"
-          />
-          {(orderMin || orderMax) && (
-            <button
-              onClick={() => { setOrderMin(''); setOrderMax(''); }}
-              className="text-xs text-red-500 hover:underline ml-1 font-medium"
-            >
-              Limpiar
-            </button>
-          )}
-        </div>
+              <div className="toolbar-subrow">
+                <span className="toolbar-subrow-label">Nº Pedido:</span>
+                <input
+                  type="number"
+                  placeholder="Desde"
+                  value={orderMin}
+                  onChange={(e) => setOrderMin(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') runOrderSearch(); }}
+                  className="toolbar-compact-input"
+                />
+                <span className="toolbar-subrow-sep">-</span>
+                <input
+                  type="number"
+                  placeholder="Hasta"
+                  value={orderMax}
+                  onChange={(e) => setOrderMax(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') runOrderSearch(); }}
+                  className="toolbar-compact-input"
+                />
+                <button
+                  type="button"
+                  onClick={runOrderSearch}
+                  disabled={!orderMin && !orderMax}
+                  className="toolbar-link-button"
+                >
+                  Buscar
+                </button>
+                {(orderMin || orderMax || isOrderSearchActive) && (
+                  <button
+                    type="button"
+                    onClick={clearOrderSearch}
+                    className="toolbar-link-button danger"
+                  >
+                    Limpiar
+                  </button>
+                )}
+                {isOrderSearchActive ? (
+                  <span className="toolbar-subrow-info">
+                    {orderSearchInfo
+                      ? orderSearchInfo.customerCount > 0
+                        ? `Mostrando el historial de ${orderSearchInfo.customerCount} cliente${orderSearchInfo.customerCount === 1 ? '' : 's'} relacionados con el pedido ${appliedOrderFrom === appliedOrderTo ? `#${appliedOrderFrom}` : `#${appliedOrderFrom}-#${appliedOrderTo}`}, en cualquier bandeja.`
+                        : `Ningún pedido coincide con ${appliedOrderFrom === appliedOrderTo ? `#${appliedOrderFrom}` : `#${appliedOrderFrom}-#${appliedOrderTo}`}.`
+                      : 'Buscando...'}
+                  </span>
+                ) : null}
+              </div>
+              <div className="toolbar-subrow">
+                <span className="toolbar-subrow-label">Ver mensajes de otros momentos:</span>
+                <input
+                  type="date"
+                  value={anchorDateInput}
+                  onChange={(e) => setAnchorDateInput(e.target.value)}
+                  className="toolbar-compact-input"
+                />
+                <button
+                  type="button"
+                  onClick={jumpToAnchorDate}
+                  disabled={!anchorDateInput}
+                  className="toolbar-link-button"
+                >
+                  Ir a esta fecha
+                </button>
+                {appliedAnchorDate ? (
+                  <button
+                    type="button"
+                    onClick={clearAnchorDate}
+                    className="toolbar-link-button danger"
+                  >
+                    Volver a {listDirection === 'desc' ? 'lo más reciente' : 'lo más antiguo'}
+                  </button>
+                ) : null}
+              </div>
               <div className="view-toggle">
                 <button
                   className={viewMode === 'tickets' ? 'view-toggle-btn active' : 'view-toggle-btn'}
@@ -1244,7 +1397,6 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
     const existingLabels = new Set(
       ticket.tags.map((t) => t.label.toLowerCase().trim())
     );
-
     const extraLabels = [
       ticket.templateLabel?.label,
       ticket.category,
@@ -1266,6 +1418,17 @@ const attachmentOwnerId = threadPendingTicketId || threadAnchorTicketId || selec
                       </button>
                     </div>
                   ))}
+                  {!loading && nextCursor ? (
+                    <div className="load-more-footer">
+                      <button type="button" onClick={loadMoreTickets} disabled={loadingMore}>
+                        {loadingMore
+                          ? 'Cargando...'
+                          : isOrderSearchActive || listDirection === 'desc'
+                            ? 'Cargar más antiguos'
+                            : 'Cargar siguientes tickets'}
+                      </button>
+                    </div>
+                  ) : null}
                 </>
               ) : (
                 <>
@@ -1478,6 +1641,7 @@ function ThreadPane({
   onRemoveAttachment: (id: string) => void;
 }) {
   const [expandedDiffs, setExpandedDiffs] = useState<Set<string>>(() => new Set());
+  const [loadingCta, setLoadingCta] = useState<string | null>(null);
 
   const toggleReplyDiff = (messageId: string) => {
     setExpandedDiffs((current) => {
@@ -1489,6 +1653,27 @@ function ThreadPane({
       }
       return next;
     });
+  };
+
+  const applyCtaReply = async (cta: { label: string; subintent: string }) => {
+    if (draft.trim()) {
+      const confirmed = window.confirm('Esto sustituira el texto actual del borrador. ¿Continuar?');
+      if (!confirmed) return;
+    }
+    setLoadingCta(cta.subintent);
+    try {
+      const response = await fetch(`/api/approved-replies/by-subintent?subintent=${encodeURIComponent(cta.subintent)}`);
+      const data = await response.json().catch(() => null);
+      if (data?.ok && data.approvedResponse) {
+        onDraftChange(data.approvedResponse);
+      } else {
+        window.alert('Todavia no hay una respuesta aprobada guardada para esta plantilla.');
+      }
+    } catch {
+      window.alert('No se pudo cargar la respuesta aprobada. Intentalo de nuevo.');
+    } finally {
+      setLoadingCta(null);
+    }
   };
 
   if (!customerEmail) {
@@ -1632,31 +1817,16 @@ function ThreadPane({
       </div>
 
       <section className="thread-composer">
-        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', paddingBottom: '10px', marginBottom: '8px', borderBottom: '1px solid #e2e8f0' }}>
+        <div className="cta-quick-reply-bar">
           {CTA_BUTTONS.map((cta) => (
             <button
               key={cta.subintent}
               type="button"
-              onClick={() => {
-                const found = approvedReplies.find((item: any) => item.subintent === cta.subintent);
-                if (found) {
-                  onDraftChange(found.approved_response);
-                }
-              }}
-              style={{
-                padding: '4px 10px',
-                fontSize: '11px',
-                fontWeight: 500,
-                borderRadius: '6px',
-                border: '1px solid #cbd5e1',
-                backgroundColor: '#ffffff',
-                color: '#1e293b',
-                cursor: 'pointer',
-                boxShadow: '0 1px 2px rgba(0,0,0,0.05)',
-                transition: 'all 0.15s ease'
-              }}
+              className="cta-quick-reply-button"
+              disabled={loadingCta === cta.subintent}
+              onClick={() => applyCtaReply(cta)}
             >
-              {cta.label}
+              {loadingCta === cta.subintent ? 'Cargando...' : cta.label}
             </button>
           ))}
         </div>
