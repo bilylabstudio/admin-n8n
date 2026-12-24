@@ -35,9 +35,11 @@ color-scheme: light;
 --line: rgba(46, 42, 57, 0.14);
 --focus: #63b2b7;
 --gummy-teal: #63b2b7;
---gummy-violet: #a891f6;
+--gummy-teal-deep: #2a7076;
+--gummy-violet: #7069bc;
 --gummy-ink: #2e2a39;
 --gummy-blue: #334fb4;
+--brand-ink: #121212;
 --review-amber: #7d5f00;
 --review-amber-bg: #fff5d1;
 --error-red: #a43d35;
@@ -94,8 +96,41 @@ align-items: center;
 justify-content: space-between;
 gap: 16px;
 padding: 10px 18px;
-border-bottom: 1px solid var(--line);
-background: var(--surface);
+border-bottom: 4px solid var(--gummy-teal);
+background: var(--brand-ink);
+color: #fff;
+}
+
+/* Marca a tope (Fase E): cabecera oscura con acento teal, en vez de la
+   cabecera neutra en blanco. El logo es un PNG negro, asi que se invierte
+   a blanco por CSS para que se vea sobre el fondo oscuro. */
+.admin-topbar .brand-lockup img {
+filter: brightness(0) invert(1);
+}
+
+.admin-topbar h1 {
+color: #fff;
+}
+
+.admin-topbar .eyebrow {
+color: #b9b9b9;
+}
+
+.admin-topbar .topbar-subtitle {
+color: #b9b9b9;
+}
+
+.admin-topbar .topbar-meta {
+color: #9a9a9a;
+}
+
+.admin-topbar .topbar-meta a {
+color: #8fd6db;
+font-weight: 700;
+}
+
+.admin-topbar .topbar-meta a:last-of-type {
+color: #ff9a90;
 }
 
 .brand-lockup {
@@ -353,6 +388,8 @@ color: var(--ink);
 
 .status-link.active {
 border-color: var(--line);
+box-shadow: inset 3px 0 0 var(--gummy-teal);
+font-weight: 700;
 }
 
 .status-link strong {
@@ -363,6 +400,11 @@ background: var(--surface-raised);
 color: var(--ink-soft);
 text-align: center;
 font-size: 12px;
+}
+
+.status-link.active strong {
+background: var(--gummy-teal-deep);
+color: #fff;
 }
 
 .ticket-list-panel {
@@ -488,7 +530,7 @@ background: none;
 padding: 2px 0;
 font-size: 12px;
 font-weight: 700;
-color: var(--gummy-blue);
+color: var(--gummy-violet);
 cursor: pointer;
 }
 
@@ -1046,27 +1088,53 @@ text-decoration: underline;
 }
 
 .cta-quick-reply-button {
-  padding: 4px 10px;
-  font-size: 11px;
-  font-weight: 500;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink);
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 10px;
+  border: none;
+  background: var(--gummy-teal-deep);
+  color: #fff;
   cursor: pointer;
-  box-shadow: 0 1px 3px rgba(46, 42, 57, 0.08);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+  box-shadow: 0 1px 3px rgba(18, 18, 18, 0.12);
+  transition: filter 0.15s ease, box-shadow 0.15s ease, transform 0.05s ease;
 }
 
 .cta-quick-reply-button:hover:not(:disabled) {
-  border-color: rgba(99, 178, 183, 0.5);
-  color: var(--gummy-teal);
-  box-shadow: 0 2px 6px rgba(46, 42, 57, 0.1);
+  filter: brightness(1.08);
+  box-shadow: 0 2px 8px rgba(18, 18, 18, 0.18);
+}
+
+.cta-quick-reply-button:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .cta-quick-reply-button:disabled {
   cursor: not-allowed;
   opacity: 0.6;
+}
+
+/* Colores por tipo de respuesta rapida, en el mismo orden que CTA_BUTTONS
+   en inbox-client.tsx (sin tocar el componente): pedidos en camino/recibidos
+   en teal, enlaces y retrasos en violeta, cancelaciones en negro de marca,
+   reembolsos en ambar y confirmacion en verde. */
+.cta-quick-reply-bar .cta-quick-reply-button:nth-child(2),
+.cta-quick-reply-bar .cta-quick-reply-button:nth-child(6),
+.cta-quick-reply-bar .cta-quick-reply-button:nth-child(7) {
+  background: var(--gummy-violet);
+}
+
+.cta-quick-reply-bar .cta-quick-reply-button:nth-child(4) {
+  background: var(--brand-ink);
+}
+
+.cta-quick-reply-bar .cta-quick-reply-button:nth-child(5) {
+  background: #fff3cd;
+  color: #7a5b00;
+}
+
+.cta-quick-reply-bar .cta-quick-reply-button:nth-child(8) {
+  background: #1f7a52;
 }
 
 .audit-panel {
@@ -1845,9 +1913,9 @@ text-decoration: underline;
   border-radius: 999px;
   display: grid;
   place-items: center;
-  background: var(--gummy-teal);
+  background: linear-gradient(90deg, var(--gummy-teal-deep), var(--gummy-violet));
   color: #fff;
-  box-shadow: 0 8px 18px rgba(99, 178, 183, 0.28);
+  box-shadow: 0 8px 18px rgba(18, 18, 18, 0.22);
 }
 
 .composer-send-button span {
